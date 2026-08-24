@@ -3,18 +3,16 @@ import { createFileRoute, useRouter } from '@tanstack/react-router'
 import { createServerFn } from '@tanstack/react-start'
 import { useServerFn } from '~/lib/useServerFn'
 
+const REFRESH_POLL_MS = 1500
+
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+import { rankArticles } from '~/lib/ranking'
+
 const getArticles = createServerFn({ method: 'GET' })
   .inputValidator((data: { limit?: number; offset?: number; oldestDays?: number }) => data)
   .handler(async ({ data }) => {
     try {
       const db = await import('~/lib/db').then(m => m.getDb())
-      const limit = data?.limit || 100
-      const offset = data?.offset || 0
-      const oldestDays = data?.oldestDays || 10
-
-      const cutoffDate = new Date()
-      cutoffDate.setDate(cutoffDate.getDate() - oldestDays)
-      const cutoffTime = cutoffDate.getTime()
 
       const articles = db.prepare(`
         SELECT a.*, f.title as feed_title, f.favicon_url, f.is_favorite as feed_is_favorite, f.id as feed_id
@@ -24,33 +22,7 @@ const getArticles = createServerFn({ method: 'GET' })
         ORDER BY a.is_read ASC, a.ai_score DESC, a.published DESC
       `).all() as any[]
 
-      const filtered = articles.filter(a => {
-        const pubDate = a.published ? new Date(a.published).getTime() : null
-        const fetchDate = new Date(a.fetched_at).getTime()
-        const articleTime = pubDate || fetchDate
-        return articleTime >= cutoffTime
-      })
-
-      const now = Date.now()
-      const twelveHrMs = 12 * 60 * 60 * 1000
-
-      const sorted = filtered.slice(offset, offset + limit).sort((a, b) => {
-        if (a.is_read !== b.is_read) return a.is_read - b.is_read
-
-        const ageA = now - new Date(a.published || a.fetched_at).getTime()
-        const ageB = now - new Date(b.published || b.fetched_at).getTime()
-        const bucketA = Math.min(4, Math.floor(ageA / twelveHrMs))
-        const bucketB = Math.min(4, Math.floor(ageB / twelveHrMs))
-        const recencyA = Math.max(0, 1 - bucketA * 0.25)
-        const recencyB = Math.max(0, 1 - bucketB * 0.25)
-
-        const compositeA = ((a.ai_score || 0) * 0.6) + (recencyA * 0.4)
-        const compositeB = ((b.ai_score || 0) * 0.6) + (recencyB * 0.4)
-
-        return compositeB - compositeA
-      })
-
-      return sorted
+      return rankArticles(articles, data)
     } catch (err) {
       console.error('[getArticles] Error:', err)
       throw err
@@ -245,7 +217,6 @@ function FeedPage() {
   const handleDismiss = useServerFn(dismissArticle)
   const handleToggleDarkMode = useServerFn(toggleDarkMode)
   const [showSun, setShowSun] = React.useState(darkMode)
-  const [initialLoad, setInitialLoad] = React.useState(true)
   const [menuOpen, setMenuOpen] = React.useState(false)
   const [showScrollTop, setShowScrollTop] = React.useState(false)
   const [settingsOpen, setSettingsOpen] = React.useState(false)
@@ -260,28 +231,54 @@ function FeedPage() {
     setArticlesList(arts || [])
   }
 
-  const onRefresh = async () => {
-    setRefreshing(true)
-    const result = await handleRefresh({ data: { force: true, scoreArticles: true } })
-    setRefreshing(false)
-    if (result?.ok) {
-      await loadArticles()
-    }
-  }
+  const onRefresh = async () => runRefreshWithPolling(true)
 
-  const onLoadRefresh = async () => {
+  const mountedRef = React.useRef(true)
+  React.useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  const runRefreshWithPolling = async (force: boolean) => {
     setRefreshing(true)
-    await handleRefresh({ data: { force: false, scoreArticles: true } })
-    await loadArticles()
-    setRefreshing(false)
+
+    let refreshDone = false
+    const refreshPromise = handleRefresh({ data: { force, scoreArticles: true } })
+      .then(result => {
+        refreshDone = true
+        return result
+      })
+      .catch(err => {
+        console.error('[refreshFeeds] Error:', err)
+        refreshDone = true
+        return null
+      })
+
+    while (!refreshDone && mountedRef.current) {
+      await sleep(REFRESH_POLL_MS)
+      if (!refreshDone && mountedRef.current) {
+        await loadArticles()
+      }
+    }
+
+    const result = await refreshPromise
+    if (mountedRef.current) {
+      await loadArticles()
+      setRefreshing(false)
+    }
+    return result
   }
 
   React.useEffect(() => {
-    if (initialLoad) {
-      setInitialLoad(false)
-      onLoadRefresh()
-    }
-  }, [initialLoad])
+    let cancelled = false
+    ;(async () => {
+      await loadArticles()
+      if (!cancelled) {
+        await runRefreshWithPolling(false)
+      }
+    })()
+    return () => { cancelled = true }
+  }, [])
 
   React.useEffect(() => {
     const handleScroll = () => {
@@ -352,17 +349,14 @@ function FeedPage() {
               onClick={onRefresh}
               disabled={refreshing}
               className="menu-item"
+              title={refreshing ? 'Refreshing...' : undefined}
             >
-              {refreshing ? (
-                <span className="spinner" />
-              ) : (
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <path d="M23 4v6h-6"/>
-                  <path d="M1 20v-6h6"/>
-                  <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
-                </svg>
-              )}
-              <span>{refreshing ? "Refreshing..." : "Refresh Feeds"}</span>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M23 4v6h-6"/>
+                <path d="M1 20v-6h6"/>
+                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
+              </svg>
+              <span>Refresh Feeds</span>
             </button>
             <button
               onClick={() => { setMenuOpen(false); setSettingsOpen(true); }}
@@ -379,6 +373,12 @@ function FeedPage() {
       </header>
 
       <div className="articles-list">
+          {refreshing && (
+            <div className={`loading-state ${articlesList.length > 0 ? 'inline' : ''}`}>
+              <span className="spinner" />
+              <span>Loading articles...</span>
+            </div>
+          )}
           {articlesList.map((article: any) => (
             <ArticleCard key={article.id} article={article} onDismiss={handleDismiss} onClick={handleClick} />
           ))}

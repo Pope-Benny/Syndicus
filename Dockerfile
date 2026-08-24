@@ -21,6 +21,7 @@ RUN apk add --no-cache tini
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server.ts ./
+COPY --from=builder /app/src/lib/ranking.ts ./src/lib/ranking.ts
 COPY package.json ./
 
 EXPOSE 3004
